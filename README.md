@@ -1,20 +1,30 @@
-# Citynet-phase1
+# CityNet • maintenance candidate
 
-This is the open-source repository for the CityNet dataset.
+Base snapshot [840c8088adef](https://github.com/citynet-at-git/Citynet-phase1/tree/840c8088adef08746adf93801b7e13bb80da38d2). This copy is a revision for future analyses. Historical scores are not expected outputs. Model checkpoints, dispatch requests, dated traffic indices and the precise historical training environment are not supplied. No raw data are bundled.
 
-## Repository status
+Use Python 3.12, NumPy 2.3.5, SciPy, scikit-learn, Matplotlib and PyTorch 2.6 CPU. Use a clean checkout. Do not run with Python -O. Use only trusted checkpoints.
 
-The source code in this repository has been reviewed and lightly maintained for
-the current manuscript submission. This update improves documentation and
-command-line descriptions only; the original algorithms, model structures,
-training procedures, and default experiment settings remain unchanged.
+The processed archive was linked on [Google Drive](https://drive.google.com/file/d/1ywJpHcOcov09l_eMIhzrDkNvj6b4nzJa/view?usp=sharing) and [Baidu](https://pan.baidu.com/s/1Cm-lyV1csZwgN_RQYKBAHg) (city). Check all third-party terms before reuse. Arrays are aggregated. Pickup is served activity. The idle series is an index. The archive does not establish a start date for speed arrays.
 
-## Download data
-You can download our dataset via 
-- https://drive.google.com/file/d/1ywJpHcOcov09l_eMIhzrDkNvj6b4nzJa/view?usp=sharing or 
-- https://pan.baidu.com/s/1Cm-lyV1csZwgN_RQYKBAHg               (**access code:** city)
+## Standalone checks
 
-After downloading the dataset, adjust the local path prefix used by the experiment scripts to match your environment.
+    python flat.py data.zip arrays
+    python safe_reference.py arrays regional.csv
+    python speed_reference.py arrays links.csv
+
+Use empty output paths. Only the archived release matching the pinned checksum is accepted. Regional rows use the intersection of valid cells and windows, with five lags. The reference uses all eligible targets, a 70/15/15 split by forecast time, a train-only scale and uncapped outcomes. The restricted block still has an external validation period. The link check scores only observed targets with history, separately by horizon. Original speed experiments used different handling of zero and missing values. code2/run_traffic.py is a legacy script only and does not implement the observed-only protocol.
+
+## Training entry points
+
+For the old directory layout see the pinned repository. Use the original nested dataset root as DATA. For four cities, run the supplied roads.py using the archive and flat arrays, then put the resulting *_grid_edges_main.npz files in DATA/road/. Use the regenerated grid edges only in new analyses. No regional line file exists for Chengdu or Xi'an. The graph entry adds self-loops to their empty line graph.
+
+    python roads.py data.zip arrays --out roads
+    python code1/run.py -p DATA -n chengdu -s inflow -m LR -t 3
+    python code2/run.py -p DATA -n cd -m GCN -u 2 -b 32 --epochs 1
+
+The last command is a smoke test. The grid scripts use long city names, the graph scripts use two-letter codes. The updated regional training paths use five consecutive lags, no weather, no dynamic clipping and training-range scaling. They retain the original grid endpoint rule (the last possible target is omitted). The separate standalone reference includes that target. Static POI preprocessing is distinct from dynamic series scaling. The LR entry uses alpha 0.01. The regional graph models use separate branches and test after validation selection. Archived graphs, historical data cleaning and the original model states are not reconstructed by these changes.
+
+Transfer requires a trusted source LSTM with the same channel order, scale convention and lag setup. Set -s all -m LSTM -w 0 -t 3, --source and --target (long names), --source-path, -a finetune or -a regiontrans. The latter also requires a POI dictionary and --loss-w 0.01. The loading checks cover parameter and buffer values before training, 4→3 channel selection by lag, and invalid weights. Neither the checks nor a successful training run authenticate historical results. Unsupported configurations are outside the tested scope.
 
 ## Dataset architecture
 ```
@@ -24,7 +34,7 @@ citynet-phase1-data
 │   │   mask_{$cname}.npy               #Spatiotemporal masks to invalidate regions with scarce data in various ML tasks
 │   
 └───poi
-|   │   poi_vector_{$cname}.npy         #Processed POI vectors
+|   │   poi_vectors_{$cname}.npy         #Processed POI vectors
 │   
 └───road
 |   │   {$cname}_conn_none.npy          # Region-wise road connectivity
@@ -42,7 +52,7 @@ citynet-phase1-data
 │       │   {$cname}supply.npy          # Processed region-based idle-driving time data
 │   
 └───weather
-|   │   Weather_clean_{$full_cname}.npy # Raw meterology log
+|   │   Weather_clean_{$full_cname}.csv # Raw meteorology log
 |   │   weather_{$cname}.npy            # Processed city-based weather data
 │   
 └───traffic_speed
@@ -51,103 +61,5 @@ citynet-phase1-data
 │       │   {$cname}_id_arr.npy         # Road-id array
 │       │   {$cname}_speed.npy          # History of road speed
 ```
-How to load npy file:
-```python
-import numpy as np
-np.load('fname.npy',allow_pickle=True)
-```
 
-## Environment note
-
-The programs were originally developed with Python, NumPy, SciPy,
-scikit-learn, Matplotlib, and PyTorch. The region-matching utility also uses
-`dtaidistance`. Exact historical package versions were not recorded, so users
-should document the versions used for any new reproduction run.
-
-## Run demo code
-
-### Supervise learning
-
-We put codes for all graph models in folder `code2`, and CNN/LSTM in folder `code1`. 
-
-**GNN model for traffic speed prediction**:
-```python
-python3 code2/run_traffic.py -n [hk|xa|cd] -m [ha|gat|gcn] -l 0.001 -u 3 -b 16
-```
-**GNN model for taxi service prediction**:
-```python
-python3 code2/run.py -n [bj|sh|sz|xa|cd|cq] -s [all|demand|supply|inflow|outflow] -m [gat|gcn] -l 0.001 -u 3 -b 16
-```
-**CNN/LSTM model for taxi service prediction**:
-
-```python
-python3 code1/run.py -n [bj|sh|sz|xa|cd|cq] -s [all|demand|supply|inflow|outflow] -m [CNN|LSTM] -l 0.001 -b 8 -e 75 -w 1
-```
-**Parameters**: 
-- `run.py  `parameters: 
-    - `-p`: Path prefix 
-    - `-y`: Output length 
-    - `-n`: Abbr. name of city
-    - `-s`: Name of service
-    - `-m`: Name of model
-    - `-l`: Learning rate
-    - `-b`: Batch size
-    - `-u`: Number of layers
-
-
-
-### Transfer learning
-
-We put codes for all transfer learning experiments in `code1`. 
-
-**Procedure**:
-
-- First, run
-
-```python
-python3 code1/gen_rt_dict.py -s SOURCE -t TARGET -p PERIOD -m METRIC
-```
-
-to generate the matching dictionary for RegionTrans. 
-
-- Second, train source models (we currently support LSTM only) via
-
-```python
-python3 code1/run.py -n [bj|sh|sz|xa|cd|cq] -s [all|demand|supply|inflow|outflow] -m LSTM -l 0.001 -b 8 -e 75 -w 1
-```
-
-using the hyperparameters you like. 
-
-- Third, run fine tuning via 
-
-```python
-python3 code1/run_transfer.py -n [bj|sh|sz|xa|cd|cq] -s [all|demand|supply|inflow|outflow] -a finetune -t T --source SOURCE --target TARGET --source-path PATH
-```
-
-or run RegionTrans via
-
-```python
-python3 code1/run_transfer.py -n [bj|sh|sz|xa|cd|cq] -s [all|demand|supply|inflow|outflow] -a regiontrans -t T --source SOURCE --target TARGET --source-path PATH --loss-w 0.01 --dictpath DICTPATH
-```
-
-**Parameters**: 
-
-- `gen_rt_dict.py` parameters: 
-    - `-s, -t`: source and target cities, including `beijing, shanghai, shenzhen, chongqing, chengdu, xian`. 
-    - `-m`: the metric for matching, including `poi, poi-cos, corr, dtw`. By default we use `poi`. 
-        - `poi`: inner product of poi vectors
-        - `poi-cos`: cosine similarity of poi vectors
-        - `corr`: Pearson correlation between task time series
-        - `dtw`: dynamic time warping distance between task time series (warning: this may be very slow)
-
-- `run_transfer.py  `parameters: 
-    - `--source, --target`: source and target cities
-    - `-t`: Data amount (in number of days) for the target city
-    - `--source-path`: path for the model trained on source data
-    - `--loss-w`: The loss for region consistency for RegionTrans. By default we use 0.01. 
-    - `--dictpath`: The path for the region matching dictionary for RegionTrans
-
-
-
-
-
+The diagram shows the union of available files. No idle series is supplied for Chengdu or Xi’an. Numeric arrays can be loaded with np.load(path, allow_pickle=False). Use roads.py only on the verified archive for structural road data.
