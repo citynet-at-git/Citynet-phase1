@@ -119,7 +119,7 @@ class attn(nn.Module):
         w2 = Wh[:,edge[1,:],:]
         edge_h = torch.cat((w1,w2),dim=-1) #(B,e,2d)
 
-        edge_e = torch.exp(-self.leakyrelu(self.a(edge_h).squeeze()))
+        edge_e = torch.exp(-self.leakyrelu(self.a(edge_h).squeeze(-1)))
 
         edge_e = [torch.sparse_coo_tensor(edge,edge_e[b,:],(N,N)) for b in range(0,B)]
 

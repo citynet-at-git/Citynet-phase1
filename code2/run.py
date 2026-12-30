@@ -12,7 +12,7 @@ parser = argparse.ArgumentParser(
 
 parser.add_argument('-p','--path_prefix',default='../citynet-phase1-data/')
 parser.add_argument('-n','--city_name',default='bj')
-parser.add_argument('-y','--output_length',default=1)
+parser.add_argument('-y','--output_length',type=int,choices=[1],default=1)
 parser.add_argument('-s','--service',default='all')
 parser.add_argument('-x','--input_lag_mode',default=1)
 parser.add_argument('-m','--model',default='GAT')
@@ -21,9 +21,11 @@ parser.add_argument('-l','--learning_rate',default=0.001)
 parser.add_argument('-u','--num_layers',default=8)
 
 #load all args
+parser.add_argument('--epochs',type=int,default=75)
 args = parser.parse_args()
+if args.epochs<1:parser.error('epochs must be positive')
 
-pref = args.path_prefix # prefix of file paths ~/citynet-phase1-data
+pref = args.path_prefix.rstrip('/')+'/' # prefix of file paths ~/citynet-phase1-data
 cname = args.city_name  # bj or sh or ...
 ylength = args.output_length # temporal length of prediction output
 service = args.service #service name -- demand/inflow/... or all
@@ -40,34 +42,34 @@ print(args)
 device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 print(device)
 
-def min_max_normalize(data,cut_off_percentile=0.99):
-    sl = sorted(data.flatten())
-    max_val = sl[int(len(sl)*cut_off_percentile)]
-    min_val = max(0,sl[0])
-    data[data>max_val]=max_val
-    data[data<min_val]=min_val
-    data-=min_val
-    data/=(max_val-min_val)
-    return data,max_val,min_val
+def fit_rows(tm,period=None):
+    if int(lag_mode)!=1: raise ValueError("Reference uses five consecutive lags (-x 1)")
+    valid=np.flatnonzero(np.convolve(tm.astype(int),np.ones(6,int),"valid")==6)+5
+    valid=valid[valid<len(tm)-1]  # keep historical endpoint shared by regional paths
+    train=valid[:int(.7*len(valid))]
+    if period is not None:
+        a,b=period
+        train=train[(train>=a+5)&(train<b)]
+        if len(train)!=b-a-5: raise ValueError("Incomplete training block")
+    return np.unique(train[:,None]-np.arange(6))
+
+def min_max_normalize(data,cut_off_percentile=None):
+    if cut_off_percentile is not None:  # static POIs
+        hi=np.partition(data.ravel(),int(data.size*cut_off_percentile))[int(data.size*cut_off_percentile)]
+        return np.minimum(data,hi)/max(hi,1),hi,0
+    hi=float(data[rows].max())
+    if not hi>0: raise ValueError("Empty training signal")
+    return data/hi,hi,0
 
 def split(data,lags,temporal_mask,portion=[0.7,0.15,0.15]):
     assert(sum(portion)==1.0)
     x = []
     y = []
-    cnt=-lags[0]
-    for i in range(-lags[0],len(temporal_mask)-ylength):
-        x_idx = list(map(lambda x:x+cnt,lags))
-        y_idx = [cnt+o for o in range(0,ylength)]
-        
-        x_idxs = list(map(lambda x:x+i,lags))
-        y_idxs = [i+o for o in range(0,ylength)]
-
-        selected = temporal_mask[(x_idxs+y_idxs)]
-        if(temporal_mask[i]==1):
-            cnt+=1
-        if(selected.sum()<len(selected)):
-            continue
-        if (temporal_mask[x_idx+y_idx]==0).sum() == 0:
+    # Index raw time first, matching the code1 endpoint convention.
+    for i in range(-lags[0], len(temporal_mask) - ylength):
+        x_idx = [j+i for j in lags]
+        y_idx = [i+o for o in range(ylength)]
+        if temporal_mask[x_idx+y_idx].all():
             x.append(data[x_idx])
             y.append(data[y_idx])
 
@@ -114,7 +116,7 @@ def rmse(T,P,preserve_f_dim=False):
         return np.sqrt(((T-P)**2).mean())
     
 def idx_2d_to_1d(from_coord,from_shape):
-    if(from_coord[0]>from_shape[0]-1 or from_coord[1]>from_shape[1]-1):
+    if not (0 <= from_coord[0] < from_shape[0] and 0 <= from_coord[1] < from_shape[1]):
         return None
     else:
         return from_shape[1]*from_coord[0]+from_coord[1]
@@ -159,6 +161,7 @@ spatial_mask = (mask.mean(0)>0).flatten() #(lng*lat)
 print('temporal mask density:',temporal_mask.sum()/len(temporal_mask),'; shape:',temporal_mask.shape)
 print('spatial mask density:',spatial_mask.sum()/len(spatial_mask.flatten()),'; shape:',spatial_mask.shape)
 
+rows=fit_rows(temporal_mask)
 #load data and minmax normalize    
 #poi,poi_max,poi_min = min_max_normalize(np.load(pref+'poi/poi_vectors_'+cname+'.npy'),0.9) #(lng,lat,14)
 poi_raw = np.load(pref+'poi/poi_vectors_'+cname+'.npy') #(lng,lat,14)
@@ -169,9 +172,9 @@ poi_raw = np.reshape(poi_raw,(lng*lat,poi_raw.shape[2])) #(lng*lat,14)
 poi_mask = poi_raw[spatial_mask,:] #(masked_n,14)
 poi,poi_max,poi_min = min_max_normalize(poi_mask,0.9) #(masked_n,14), int, int
 
-weather_hour,weather_max,weather_min = min_max_normalize(np.load(pref+'weather/weather_'+cname+'.npy')) # one-hour
-weather_copy = np.stack([weather_hour,weather_hour],axis=1).reshape(weather_hour.shape[0]*2,weather_hour.shape[1]) #(time,49)
-weather = weather_copy[temporal_mask,:] #(masked_t,49)
+weather = np.zeros((len(temporal_mask),49),dtype=np.float32)
+weather_max,weather_min=1,0
+
 
 # all loaded data in (Sample,x/y_length(temporal),lng,lat,feature) format -- by split() function
 # for single tasks, feature = 1
@@ -212,7 +215,7 @@ if(service == 'all'):
         data_min = np.array([inflow_min,outflow_min,demand_min,supply_min]) 
     
 data = np.reshape(data,(data.shape[0],lat*lng,data.shape[-1]))
-data = data[temporal_mask,:,:][:,spatial_mask,:]
+data = data[:,spatial_mask,:]
 
 print('masked poi data loaded:',poi.shape)
 print('masked weather data loaded:',weather.shape)
@@ -227,7 +230,11 @@ if(model_name[0]=='G'):
     if(cname == 'xa' or cname=='cd'):
         road_raw = np.zeros_like(A_euc_raw)
     else:
-        road_raw = (np.load(pref+'road/'+cname+'_conn.npy')>0) #(lng*lat,lng*lat)
+        with np.load(pref+"road/"+cname+"_grid_edges_main.npz",allow_pickle=False) as edges:
+            assert int(edges["n"])==lng*lat
+            road_raw=np.zeros((lng*lat,lng*lat),dtype=bool)
+            i,j=edges["i"],edges["j"]
+            road_raw[i,j]=road_raw[j,i]=True #(lng*lat,lng*lat)
     print(road_raw.shape,spatial_mask.shape)
     A_conn = road_raw[spatial_mask,:][:,spatial_mask] #(masked_n,masked_n)
     
@@ -262,7 +269,7 @@ if(model_name in ['HA','LR','ARIMA']):
         
     if(model_name in ['LR','ARIMA']): # one-shot training phase
         if(model_name == 'LR'):
-            model = LR()
+            model = LR(reg=.01)
         if(model_name == 'ARIMA'):
             model = ARIMA()        
         model.train(train_x,train_y)
@@ -335,23 +342,15 @@ elif(model_name in ['CNN','CONVLSTM','GCN','GAT']): #iterative training
                     print('epoch',epoch,' -- val loss:',loss.item())
 
 
-                test_out_list = []
-                for i in range(0,test_x.size(0),int(batch)):
-                    end_pos = min(test_x.size(0),i+batch)    
-                    optimizer.zero_grad()            
-                    test_out_list.append(model(test_x[i:end_pos,:,:,:]))
-                test_out = torch.cat(test_out_list,dim=0)
+                if not np.isfinite(val_err[-1]):raise ValueError('Nonfinite validation loss')
+                if np.argmin(val_err)==epoch-1:
+                    best={k:v.clone() for k,v in model.state_dict().items()}
+                if epoch>=args.epochs or epoch-1-np.argmin(val_err)>=patience:break
+        model.load_state_dict(best)
+        model.eval()
+        with torch.no_grad():
+            test_pred=torch.cat([model(test_x[i:i+batch]) for i in range(0,len(test_x),batch)]).cpu().numpy()
 
-                tst_out = test_out.cpu().detach().numpy()
-                preds.append(tst_out)
-                if(len(preds)>patience):
-                    preds = preds[1:]
-
-                #early stopping criterion
-                if(np.argmin(val_err)==len(val_err)-patience):
-                    test_pred = preds[0]
-                    break
-        
 if service =='all':
     if(cname == 'xa' or cname == 'cd'):
         name_list = ['inflow','outflow','demand']
