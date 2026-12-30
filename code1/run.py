@@ -18,7 +18,7 @@ parser = argparse.ArgumentParser(
 
 parser.add_argument('-p','--path_prefix',default='../')
 parser.add_argument('-n','--city_name',default='beijing')
-parser.add_argument('-y','--output_length',default=1)
+parser.add_argument('-y','--output_length',type=int,choices=[1],default=1)
 parser.add_argument('-s','--service',default='inflow')
 parser.add_argument('-x','--input_lag_mode',default=1)
 parser.add_argument('-m','--model',default='HA')
@@ -37,7 +37,7 @@ gpu_available = torch.cuda.is_available()
 if gpu_available:
     gpu = torch.device("cuda:0")
 
-pref = args.path_prefix # prefix of file paths ~/citynet-phase1-data
+pref = os.path.join(args.path_prefix, '') # prefix of file paths ~/citynet-phase1-data
 cname = args.city_name  # bj or sh or ...
 short_cname = {
     "beijing":"bj",
@@ -71,15 +71,24 @@ transfer_data_range_3day = {
 }
 print(args)
 
-def min_max_normalize(data,cut_off_percentile=0.99):
-    sl = sorted(data.flatten())
-    max_val = sl[int(len(sl)*cut_off_percentile)]
-    min_val = max(0,sl[0])
-    data[data>max_val]=max_val
-    data[data<min_val]=min_val
-    data-=min_val
-    data/=(max_val-min_val)
-    return data,max_val,min_val
+def fit_rows(tm,period=None):
+    if int(lag_mode)!=1: raise ValueError("Reference uses five consecutive lags (-x 1)")
+    valid=np.flatnonzero(np.convolve(tm.astype(int),np.ones(6,int),"valid")==6)+5
+    valid=valid[valid<len(tm)-1]  # keep historical endpoint shared by regional paths
+    train=valid[:int(.7*len(valid))]
+    if period is not None:
+        a,b=period
+        train=train[(train>=a+5)&(train<b)]
+        if len(train)!=b-a-5: raise ValueError("Incomplete training block")
+    return np.unique(train[:,None]-np.arange(6))
+
+def min_max_normalize(data,cut_off_percentile=None):
+    if cut_off_percentile is not None:  # static POIs
+        hi=np.partition(data.ravel(),int(data.size*cut_off_percentile))[int(data.size*cut_off_percentile)]
+        return np.minimum(data,hi)/max(hi,1),hi,0
+    hi=float(data[rows].max())
+    if not hi>0: raise ValueError("Empty training signal")
+    return data/hi,hi,0
 
 def split(data,lags,temporal_mask,portion=[0.7,0.15,0.15]):
     assert(sum(portion)==1.0)
@@ -178,7 +187,7 @@ def gen_poi_A(poi,density=0.01):
 
 print('==========loading data files============')
 #load mask
-mask = np.load(pref + "%s/mask_%s.npy"%(cname, short_cname))
+mask = np.load(pref + 'mask/mask_%s.npy' % short_cname)
 temporal_mask = (mask.mean((1,2))>0) # True-False array with shape [T] 
 spatial_mask = (mask.mean(0)>0) # True-False array with shape [lng, lat]
 print('temporal mask density:',temporal_mask.sum()/len(temporal_mask))
@@ -186,6 +195,8 @@ print('spatial mask density:',spatial_mask.sum()/len(spatial_mask.flatten()))
 
 
 
+if args.weather:raise ValueError("Weather alignment unverified. Use -w 0")
+rows=fit_rows(temporal_mask,{3:transfer_data_range_3day,7:transfer_data_range_week}[args.transfer_data][cname] if args.transfer_data else None)
 #load data and minmax normalize    
 
 poi_raw = np.load(pref+'poi/poi_vectors_'+short_cname+'.npy') #(lng,lat,14)
@@ -195,8 +206,8 @@ poi_raw = np.reshape(poi_raw,(lng*lat,poi_raw.shape[2])) #(lng*lat,14)
 spatial_maskf = spatial_mask.reshape(-1)
 poi_mask = poi_raw[spatial_maskf,:] #(masked_n,14)
 poi,poi_max,poi_min = min_max_normalize(poi_mask,0.9) #(masked_n,14), int, int
-weather_hour,weather_max,weather_min = min_max_normalize(np.load(pref+'weather/weather_'+short_cname+'.npy')) # one-hour
-weather = np.stack([weather_hour,weather_hour],axis=1).reshape(weather_hour.shape[0]*2,weather_hour.shape[1]) #(time,49)
+weather = np.zeros((len(temporal_mask),49),dtype=np.float32)
+weather_max,weather_min=1,0
 
 
 
@@ -208,26 +219,26 @@ weather = np.stack([weather_hour,weather_hour],axis=1).reshape(weather_hour.shap
 # for all tasks, feature = 4 (stacked)
 
 if(service == 'inflow'):
-    data = np.expand_dims(np.load(pref + '/%s/inflow_arr_%s.npy' % (cname, short_cname)),-1) #30min
+    data = np.expand_dims(np.load(pref + 'taxi/inflow/inflow_arr_%s.npy' % short_cname),-1) #30min
     data,data_max,data_min = min_max_normalize(data)
 if(service == 'outflow'):
-    data = np.expand_dims(np.load(pref + '%s/outflow_arr_%s.npy' % (cname, short_cname)),-1) #30min
+    data = np.expand_dims(np.load(pref + 'taxi/outflow/outflow_arr_%s.npy' % short_cname),-1) #30min
     data,data_max,data_min = min_max_normalize(data)
 if(service == 'demand'):
-    demand_10min = np.load(pref + "/%s/%sdemand.npy" % (cname, short_cname)) #10min
+    demand_10min = np.load(pref + 'taxi/demand/%sdemand.npy' % short_cname) #10min
     data = np.expand_dims(np.array([demand_10min[i:i+3].sum(0) for i in range(0,demand_10min.shape[0],3)]),-1)
     data,data_max,data_min = min_max_normalize(data)
 if(service == 'supply'):
-    supply_10min = np.load(pref + "/%s/%ssupply.npy" % (cname, short_cname)) #10min
+    supply_10min = np.load(pref + 'taxi/supply/%ssupply.npy' % short_cname) #10min
     data = np.expand_dims(np.array([supply_10min[i:i+3].mean(0) for i in range(0,supply_10min.shape[0],3)]),-1)
     data,data_max,data_min = min_max_normalize(data)    
 if(service == 'all'):
-    inflow,inflow_max,inflow_min = min_max_normalize(np.load(pref+'%s/inflow_arr_%s.npy'%(cname, short_cname)))
-    outflow,outflow_max,outflow_min = min_max_normalize(np.load(pref+'%s/outflow_arr_%s.npy'%(cname, short_cname)))
-    demand_10min= np.load(pref+'/%s/%sdemand.npy'%(cname, short_cname))
+    inflow,inflow_max,inflow_min = min_max_normalize(np.load(pref + 'taxi/inflow/inflow_arr_%s.npy' % short_cname))
+    outflow,outflow_max,outflow_min = min_max_normalize(np.load(pref + 'taxi/outflow/outflow_arr_%s.npy' % short_cname))
+    demand_10min= np.load(pref + 'taxi/demand/%sdemand.npy' % short_cname)
     demand,demand_max,demand_min = min_max_normalize(np.array([demand_10min[i:i+3].sum(0) for i in range(0,demand_10min.shape[0],3)]))  
     if cname not in ['chengdu','xian']:
-        supply_10min = np.load(pref+'/%s/%ssupply.npy'%(cname, short_cname))
+        supply_10min = np.load(pref + 'taxi/supply/%ssupply.npy' % short_cname)
         supply,supply_max,supply_min = min_max_normalize(np.array([supply_10min[i:i+3].mean(0) for i in range(0,supply_10min.shape[0],3)]))
         data = np.stack([inflow,outflow,demand,supply],axis=-1)
         data_max = np.array([inflow_max,outflow_max,demand_max,supply_max])
@@ -328,7 +339,7 @@ if(model_name in ['HA','LR','ARIMA']):
 
     if(model_name in ['LR','ARIMA']): # one-shot training phase
         if(model_name == 'LR'):
-            model = LR()
+            model = LR(reg=.01)
         if(model_name == 'ARIMA'):
             pass        
         model.train(train_x,train_y)

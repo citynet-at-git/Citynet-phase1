@@ -9,7 +9,7 @@ import torch.optim as optim
 import os
 import logging
 import datetime
-import convlstm 
+import ast
 
 def masked_mae_pytorch(ypred, y, spatial_mask):
     """
@@ -497,6 +497,7 @@ class ConvLSTM(BaseModel):
 
         # build ConvLSTM
         # by default we use 2 layer convlstm
+        import convlstm
         self.convlstm = convlstm.ConvLSTM(input_dim = self.num_feat, hidden_dim = self.lstm_hidden, kernel_size = [(5, 5), (5, 5)], num_layers = 2, batch_first = True, bias = True, return_all_layers = False)
         
         
@@ -822,7 +823,15 @@ class RegionTrans_base(nn.Module):
             self.target_smask = self.target_smask.to(self.gpu)
         # read in the matching dict
         with open(matching_dict_path, 'r') as infile:
-            self.matching_dict = eval(infile.read())
+            self.matching_dict = ast.literal_eval(infile.read())
+        expected = [tuple(map(int, x)) for x in np.argwhere(target_smask)]
+        if list(self.matching_dict) != expected:
+            raise ValueError("POI dictionary must match active target cells in row-major order.")
+        for (i, j), w in self.matching_dict.values():
+            if not (0 <= i < source_smask.shape[0] and 0 <= j < source_smask.shape[1] and source_smask[i,j]):
+                raise ValueError("Invalid matched source cell.")
+            if not np.isfinite(w):
+                raise ValueError("Non-finite similarity.")
         self.matching_indices = []
         self.matching_weight = []
         max_weight = 0
@@ -1214,6 +1223,7 @@ class RegionTrans_ConvLSTM(RegionTrans_base):
             filemode = 'w')
         
         
+        import convlstm
         self.convlstm = convlstm.ConvLSTM(input_dim = self.num_feat, hidden_dim = self.lstm_hidden, kernel_size = [(5, 5), (5, 5)], num_layers = 2, 
             batch_first = True, bias = True, return_all_layers = False)
 

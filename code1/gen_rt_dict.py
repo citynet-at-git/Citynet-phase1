@@ -1,7 +1,7 @@
 
 import numpy as np
 import matplotlib.pyplot as plt
-from dtaidistance import dtw
+from pathlib import Path
 from scipy.spatial.distance import euclidean, correlation
 import time
 from sklearn.decomposition import PCA
@@ -15,6 +15,7 @@ parser.add_argument('-t', '--target', help = 'Target city')
 parser.add_argument('-p', '--period', type = int, default = 2, help = 'Time period. Unit is day')
 parser.add_argument('-g', '--granularity', type = int, help = "Granularity of time series. The unit is one timestamp (30 minutes)")
 parser.add_argument('-m', '--metric', help = "Metric to use to match regions. Including corr, dtw, poi, poi-cos")
+parser.add_argument('--data-root', type=Path, default=Path('../citynet-phase1-data'))
 args = parser.parse_args()
 
 short_dict = {
@@ -44,18 +45,18 @@ def min_max_normalize(data,cut_off_percentile=0.99):
     return data,max_val,min_val
 
 def load_data(cityname):
-    inflow = np.load("../TaxiData/%s/inflow_arr_%s.npy" % (cityname, short_dict[cityname]))
+    inflow = np.load(args.data_root / "taxi/inflow" / ("inflow_arr_%s.npy" % short_dict[cityname]))
     inflow, inflow_max, inflow_min = min_max_normalize(inflow)
 
-    outflow = np.load("../TaxiData/%s/outflow_arr_%s.npy" % (cityname, short_dict[cityname]))
+    outflow = np.load(args.data_root / "taxi/outflow" / ("outflow_arr_%s.npy" % short_dict[cityname]))
     outflow, outflow_max, outflow_min = min_max_normalize(outflow)
 
-    demand = np.load("../TaxiData/%s/%sdemand.npy" % (cityname, short_dict[cityname]))
+    demand = np.load(args.data_root / "taxi/demand" / ("%sdemand.npy" % short_dict[cityname]))
     demand = np.array([demand[i:i+3].sum(0) for i in range(0, len(demand), 3)])
     demand, demand_max, demand_min = min_max_normalize(demand)
 
     if cityname not in ['xian', 'chengdu']:
-        supply = np.load("../TaxiData/%s/%ssupply.npy" % (cityname, short_dict[cityname]))
+        supply = np.load(args.data_root / "taxi/supply" / ("%ssupply.npy" % short_dict[cityname]))
         supply = np.array([supply[i:i+3].mean(0) for i in range(0, len(supply), 3)])
         supply, supply_max, supply_min = min_max_normalize(supply)
 
@@ -66,8 +67,8 @@ def load_data(cityname):
         data = np.stack([inflow, outflow, demand], axis = -1)
         data_max = np.array([inflow_max, outflow_max, demand_max])
         data_min = np.array([inflow_min, outflow_min, demand_min])
-    mask = np.load("../TaxiData/%s/mask_%s.npy" % (cityname, short_dict[cityname]))
-    poi = np.load("../TaxiData/poi/poi_vectors_%s.npy" % short_dict[cityname])
+    mask = np.load(args.data_root / "mask" / ("mask_%s.npy" % short_dict[cityname]))
+    poi = np.load(args.data_root / "poi" / ("poi_vectors_%s.npy" % short_dict[cityname]))
     poi, poi_max, poi_min = min_max_normalize(poi)
     return data, data_max, data_min, mask, poi
 
@@ -165,6 +166,7 @@ def region_match_seq_dtw(source_name, target_name, period):
     output: a dict, keys: (i, j); values: (k, l) and a value, 
             indicating that the (i, j) in target most matches (k, l) in source, and the correlation value
     """
+    from dtaidistance import dtw
     start_time = time.time()
     src_data, _, _, src_mask, src_poi = load_data(source_name)
     src_smask = src_mask.mean(0) > 0
@@ -265,7 +267,7 @@ def region_match_poi(source_name, target_name, normalize = True, pca = False):
                         max_sim_lat = jsrc
             if max_sim == -5:
                 max_sim = 0
-            matching_dict[(itgt, jtgt)] = ((max_sim_lng, max_sim_lat), max_sim)
+            matching_dict[(itgt, jtgt)] = ((max_sim_lng, max_sim_lat), float(max_sim))
     filename = "regiontrans_dict/s_%s_t_%s_poi" % (short_dict[source_name], short_dict[target_name])
     if normalize:
         filename += 'cos'
@@ -273,6 +275,7 @@ def region_match_poi(source_name, target_name, normalize = True, pca = False):
         outfile.write(str(matching_dict))
     return matching_dict
 
+Path("regiontrans_dict").mkdir(exist_ok=True)
 if args.metric == 'corr':
     region_match_seq_corr(args.source, args.target, period = args.period, granu= args.granularity)
 elif args.metric == 'dtw':

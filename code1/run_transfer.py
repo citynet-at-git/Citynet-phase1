@@ -11,12 +11,36 @@ import os
 import logging
 
 
+def checked_lstm_init(model, checkpoint, source_features, target_features):
+    # Inputs and outputs are ordered [inflow, outflow, pickup, (idle)].
+    # Only plain state dictionaries from a trusted, matching training run.
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    expected = model.state_dict()
+    if set(state) != set(expected):
+        raise ValueError("Checkpoint keys differ. Check model and weather settings.")
+    if state["conv1.weight"].shape[1] != source_features or state["linear.weight"].shape[0] != source_features:
+        raise ValueError("Source checkpoint and data disagree on channels.")
+    if source_features != target_features:
+        if (source_features, target_features) != (4, 3):
+            raise ValueError("Only 4-to-3 or identical channels are supported.")
+        state["conv1.weight"] = state["conv1.weight"][:, :3].contiguous()
+        state["linear.weight"] = state["linear.weight"][:3].contiguous()
+        state["linear.bias"] = state["linear.bias"][:3].contiguous()
+    for key, value in expected.items():
+        if state[key].shape != value.shape or state[key].dtype != value.dtype:
+            raise ValueError("Incompatible tensor: " + key)
+    model.load_state_dict(state, strict=True)
+    for key, value in model.state_dict().items():
+        if not torch.equal(value.detach().cpu(), state[key]):
+            raise RuntimeError("Initialisation check failed: " + key)
+    print("Source state verified before optimisation:", len(state), "tensors")
+
 parser = argparse.ArgumentParser(
     description="Run CityNet cross-city transfer-learning experiments."
 )
 
 parser.add_argument('-p','--path_prefix',default='../')
-parser.add_argument('-y','--output_length',default=1)
+parser.add_argument('-y','--output_length',type=int,choices=[1],default=1)
 parser.add_argument('-s','--service',default='inflow')
 parser.add_argument('-x','--input_lag_mode',default=1)
 parser.add_argument('-m','--model',default='HA')
@@ -41,7 +65,7 @@ gpu_available = torch.cuda.is_available()
 if gpu_available:
     gpu = torch.device("cuda:0")
 
-pref = args.path_prefix
+pref = os.path.join(args.path_prefix, '')
 target_cname = args.target
 target_shortcname = {
     "beijing":"bj",
@@ -82,16 +106,24 @@ transfer_data_range_3day = {
     "xian":(1824, 1968)
 }
 
-def min_max_normalize(data,cut_off_percentile=0.99):
-    sl = sorted(data.flatten())
-    max_val = sl[int(len(sl)*cut_off_percentile)]
-    min_val = max(0,sl[0])
-    data[data>max_val]=max_val
-    data[data<min_val]=min_val
-    data-=min_val
-    data/=(max_val-min_val)
-    return data,max_val,min_val
+def fit_rows(tm,period=None):
+    if int(lag_mode)!=1: raise ValueError("Reference uses five consecutive lags (-x 1)")
+    valid=np.flatnonzero(np.convolve(tm.astype(int),np.ones(6,int),"valid")==6)+5
+    valid=valid[valid<len(tm)-1]  # keep historical endpoint shared by regional paths
+    train=valid[:int(.7*len(valid))]
+    if period is not None:
+        a,b=period
+        train=train[(train>=a+5)&(train<b)]
+        if len(train)!=b-a-5: raise ValueError("Incomplete training block")
+    return np.unique(train[:,None]-np.arange(6))
 
+def min_max_normalize(data,cut_off_percentile=None):
+    if cut_off_percentile is not None:  # static POIs
+        hi=np.partition(data.ravel(),int(data.size*cut_off_percentile))[int(data.size*cut_off_percentile)]
+        return np.minimum(data,hi)/max(hi,1),hi,0
+    hi=float(data[rows].max())
+    if not hi>0: raise ValueError("Empty training signal")
+    return data/hi,hi,0
 
 def split(data,lags,temporal_mask,portion=[0.7,0.15,0.15]):
     assert(sum(portion)==1.0)
@@ -136,29 +168,34 @@ def masked_rmse(T,P,mask,preserve_f_dim=False):
 
 
 def load_data(cname, short_cname, serv):
-    weather_hour, weather_max, weather_min = min_max_normalize(np.load(pref + "weather/weather_" + short_cname + ".npy"))
-    weather = np.stack([weather_hour,weather_hour],axis=1).reshape(weather_hour.shape[0]*2,weather_hour.shape[1]) #(time,49)
+    global rows
+    tm=temporal_mask_target if cname==target_cname else temporal_mask_source
+    period={3:transfer_data_range_3day,7:transfer_data_range_week}[args.transfer_data][cname] if cname==target_cname else None
+    rows=fit_rows(tm,period)
+    if args.weather or model_name!="LSTM":raise ValueError("Validated transfer path requires LSTM and -w 0")
+    weather = np.zeros((len(tm),49),dtype=np.float32)
+    weather_max,weather_min=1,0
     if(serv == 'inflow'):
-        data = np.expand_dims(np.load(pref + '/%s/inflow_arr_%s.npy' % (cname, short_cname)),-1) #30min
+        data = np.expand_dims(np.load(pref + 'taxi/inflow/inflow_arr_%s.npy' % short_cname),-1) #30min
         data,data_max,data_min = min_max_normalize(data)
     if(serv == 'outflow'):
-        data = np.expand_dims(np.load(pref + '%s/outflow_arr_%s.npy' % (cname, short_cname)),-1) #30min
+        data = np.expand_dims(np.load(pref + 'taxi/outflow/outflow_arr_%s.npy' % short_cname),-1) #30min
         data,data_max,data_min = min_max_normalize(data)
     if(serv == 'demand'):
-        demand_10min = np.load(pref + "/%s/%sdemand.npy" % (cname, short_cname)) #10min
+        demand_10min = np.load(pref + 'taxi/demand/%sdemand.npy' % short_cname) #10min
         data = np.expand_dims(np.array([demand_10min[i:i+3].sum(0) for i in range(0,demand_10min.shape[0],3)]),-1)
         data,data_max,data_min = min_max_normalize(data)
     if(serv == 'supply'):
-        supply_10min = np.load(pref + "/%s/%ssupply.npy" % (cname, short_cname)) #10min
+        supply_10min = np.load(pref + 'taxi/supply/%ssupply.npy' % short_cname) #10min
         data = np.expand_dims(np.array([supply_10min[i:i+3].mean(0) for i in range(0,supply_10min.shape[0],3)]),-1)
         data,data_max,data_min = min_max_normalize(data)    
     if(serv == 'all'):
-        inflow,inflow_max,inflow_min = min_max_normalize(np.load(pref+'%s/inflow_arr_%s.npy'%(cname, short_cname)))
-        outflow,outflow_max,outflow_min = min_max_normalize(np.load(pref+'%s/outflow_arr_%s.npy'%(cname, short_cname)))
-        demand_10min= np.load(pref+'/%s/%sdemand.npy'%(cname, short_cname))
+        inflow,inflow_max,inflow_min = min_max_normalize(np.load(pref + 'taxi/inflow/inflow_arr_%s.npy' % short_cname))
+        outflow,outflow_max,outflow_min = min_max_normalize(np.load(pref + 'taxi/outflow/outflow_arr_%s.npy' % short_cname))
+        demand_10min= np.load(pref + 'taxi/demand/%sdemand.npy' % short_cname)
         demand,demand_max,demand_min = min_max_normalize(np.array([demand_10min[i:i+3].sum(0) for i in range(0,demand_10min.shape[0],3)]))  
         if cname not in ['chengdu','xian']:
-            supply_10min = np.load(pref+'/%s/%ssupply.npy'%(cname, short_cname))
+            supply_10min = np.load(pref + 'taxi/supply/%ssupply.npy' % short_cname)
             supply,supply_max,supply_min = min_max_normalize(np.array([supply_10min[i:i+3].mean(0) for i in range(0,supply_10min.shape[0],3)]))
             data = np.stack([inflow,outflow,demand,supply],axis=-1)
             data_max = np.array([inflow_max,outflow_max,demand_max,supply_max])
@@ -171,13 +208,13 @@ def load_data(cname, short_cname, serv):
 
 print('==========loading data files============')
 #load mask
-mask_source = np.load(pref + "%s/mask_%s.npy"%(source_cname, source_shortcname))
+mask_source = np.load(pref + 'mask/mask_%s.npy' % source_shortcname)
 temporal_mask_source = (mask_source.mean((1,2))>0) # True-False array with shape [T] 
 spatial_mask_source = (mask_source.mean(0)>0) # True-False array with shape [lng, lat]
 print('source temporal mask density:',temporal_mask_source.sum()/len(temporal_mask_source))
 print('source spatial mask density:',spatial_mask_source.sum()/len(spatial_mask_source.flatten()))
 
-mask_target = np.load(pref + "%s/mask_%s.npy"%(target_cname, target_shortcname))
+mask_target = np.load(pref + 'mask/mask_%s.npy' % target_shortcname)
 temporal_mask_target = (mask_target.mean((1,2))>0) # True-False array with shape [T] 
 spatial_mask_target = (mask_target.mean(0)>0) # True-False array with shape [lng, lat]
 print('target temporal mask density:',temporal_mask_target.sum()/len(temporal_mask_target))
@@ -234,8 +271,12 @@ w_target = []
 for i in range(-lag[0], len(train_data_target) - ylength +1):
     x_idx = list(map(lambda x:x+i, lag))
     y_idx = [i+o for o in range(ylength)]
-    biased_idxs = np.array(x_idx + y_idx) + idx_start_source
-    if (temporal_mask_source[biased_idxs] == 0).sum() == 0:
+    offsets = np.array(x_idx + y_idx)
+    # Match the local target support. Refuse a missing aligned RT source
+    # window rather than silently changing the target comparison set.
+    if temporal_mask_target[offsets + idx_start_target].all():
+        if args.transfer_algorithm == 'regiontrans' and not temporal_mask_source[offsets + idx_start_source].all():
+            raise ValueError("Missing aligned source window. Predefine a common subset across ALL methods.")
         x_source.append(train_data_source[x_idx])
         y_source.append(train_data_source[y_idx])
         w_source.append(train_weather_source[x_idx])
@@ -272,38 +313,7 @@ if args.transfer_algorithm == 'finetune':
     elif model_name == "LSTM":
         model = LSTM(target_cname + "/" + service, feat, lag, feat, 64, lng, lat, args.epochs, args.lr, spatial_mask_target,\
              target_datamin, target_datamax, use_ext = args.weather, ext_dim = target_weather.shape[1] if args.weather else 0)
-        source_dict = torch.load(args.source_path)
-        target_dict = model.state_dict()
-        num_loaded = 0
-        for k in target_dict.keys():
-            if k in source_dict.keys() and source_dict[k].shape == target_dict[k].shape:
-                num_loaded += 1
-                target_dict[k] = source_dict[k]
-            elif k == 'conv1.weight':
-                # convolution kernel channel mismatch
-                # mismatch channel is in dimension 1
-                if target_dict[k].shape[1] < source_dict[k].shape[1]:
-                    # target has 3 channels, source has 4
-                    target_dict[k] = source_dict[k][:, :3, :, :]    
-                else:
-                    print("Failed to load %s" % k)     
-                num_loaded += 1
-            elif k == 'linear.weight':
-                if target_dict[k].shape[0] < source_dict[k].shape[0]:
-                    # target has 3 channels, source has 4
-                    target_dict[k] = source_dict[k][:3, :]
-                else:
-                    print("Failed to load %s" % k)
-                num_loaded += 1
-            elif k == 'linear.bias':
-                if target_dict[k].shape[0] < source_dict[k].shape[0]:
-                    target_dict[k] = source_dict[k][:3]
-                else:
-                    print("Failed to load %s" % k)
-                num_loaded += 1
-            else:
-                print("Failed to load %s" % k)
-        print("Loaded %d out of %d parameters"%(num_loaded, len(target_dict)))
+        checked_lstm_init(model, args.source_path, train_x_source.shape[-1], feat)
     else:
         raise NotImplementedError("Other models not implemented for finetune.")
     if gpu_available:
@@ -352,38 +362,12 @@ elif args.transfer_algorithm == 'regiontrans':
         model = RegionTrans_LSTM(source_shortcname, target_shortcname, target_feat, target_lag, target_feat, 64, args.epochs, args.lr, \
             spatial_mask_source, spatial_mask_target, target_datamin, target_datamax, 
             use_ext = args.weather, ext_dim = target_weather.shape[1], loss_w = args.loss_w, matching_dict_path = args.dictpath)
-        source_dict = torch.load(args.source_path)
-        target_dict = model.state_dict()
-        num_loaded = 0
-        for k in target_dict.keys():
-            if k in source_dict.keys() and source_dict[k].shape == target_dict[k].shape:
-                num_loaded += 1
-                target_dict[k] = source_dict[k]
-            elif k == 'conv1.weight':
-                # convolution kernel channel mismatch
-                # mismatch channel is in dimension 1
-                if target_dict[k].shape[1] < source_dict[k].shape[1]:
-                    # target has 3 channels, source has 4
-                    target_dict[k] = source_dict[k][:, :3, :, :]    
-                else:
-                    print("Failed to load %s" % k)     
-                num_loaded += 1
-            elif k == 'linear.weight':
-                if target_dict[k].shape[0] < source_dict[k].shape[0]:
-                    # target has 3 channels, source has 4
-                    target_dict[k] = source_dict[k][:3, :]
-                else:
-                    print("Failed to load %s" % k)
-                num_loaded += 1
-            elif k == 'linear.bias':
-                if target_dict[k].shape[0] < source_dict[k].shape[0]:
-                    target_dict[k] = source_dict[k][:3]
-                else:
-                    print("Failed to load %s" % k)
-                num_loaded += 1
-            else:
-                print("Failed to load %s" % k)
-        print("Loaded %d out of %d parameters"%(num_loaded, len(target_dict)))
+        checked_lstm_init(model, args.source_path, source_feat, target_feat)
+        # Select common channels at EACH lag before flattening lag by feature.
+        if source_feat != target_feat:
+            train_x_source = train_x_source[..., :target_feat]
+            train_y_source = train_y_source[..., :target_feat]
+            source_feat = target_feat
     elif model_name == "CONVLSTM":
         model = RegionTrans_ConvLSTM(source_shortcname, target_shortcname, target_feat, target_lag, target_feat, args.epochs, args.lr, spatial_mask_source, \
             spatial_mask_target, target_datamin, target_datamax, use_ext = args.weather, ext_dim = target_weather.shape[1], 
